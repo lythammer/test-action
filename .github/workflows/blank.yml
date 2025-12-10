@@ -1,0 +1,104 @@
+name: Publish OTA Version
+
+on:
+  release:
+    types:
+      - published # When a release or pre-release is published
+      - released # When a pre-release is promoted to a release
+      - edited # When a release or pre-release is edited
+  workflow_dispatch:
+    inputs:
+      env:
+        type: choice
+        options:
+          - dev
+          - prod
+          - cn-prod
+        default: dev
+      release_id:
+        description: 'The ID of the release to publish'
+        required: true
+      tag_name:
+        description: 'The tag name of the release to publish'
+        required: true
+      release_notes:
+        description: 'The release notes of the release to publish'
+        required: false
+      only_upload:
+        description: 'Whether to only upload assets without publishing'
+        type: boolean
+        default: true
+
+jobs:
+  publish:
+    if: ${{ !github.event.release.draft }}
+    strategy:
+      matrix:
+        include: ${{ fromJSON(github.event.release.prerelease && '[{"env":"dev"}]' || inputs.env == 'dev' && '[{"env":"dev"}]' || '[{"env":"prod"},{"env":"cn-prod"}]') }}
+      fail-fast: false
+    runs-on: ubuntu-latest
+    environment: ${{ matrix.env }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - uses: denoland/setup-deno@v1
+        with:
+          deno-version: v2.1
+
+      - name: Download GitHub Release Assets
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ inputs.release_id || github.event.release.id }}
+          RELEASE_ASSETS_URL: ${{ github.event.release.assets_url }}
+          OUTPUT_DIR: ./downloads
+        run: |
+          deno task download-github-assets
+
+      - name: Upload to S3 ${{ matrix.env }}
+        env:
+          ASSETS_DIR: ./downloads
+          AWS_ENDPOINT: ${{ vars.AWS_ENDPOINT }}
+          AWS_REGION: ${{ vars.AWS_REGION }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          BUCKET_NAME: ${{ vars.OTA_BUCKET_NAME }}
+          BUCKET_PREFIX: ${{ inputs.tag_name || github.event.release.tag_name }}
+        run: |
+          deno task upload-to-s3
+
+      # - name: Upload assets to S3 on cn-${{ inputs.env || (github.event.release.prerelease && 'dev' || 'prod') }}
+      #   if: ${{ !github.event.release.prerelease }}
+      #   env:
+      #     ASSETS_DIR: ./downloads
+      #     AWS_ENDPOINT: https://s3.${{ vars.AWS_REGION_CN }}.amazonaws.com.cn
+      #     AWS_REGION: ${{ vars.AWS_REGION_CN }}
+      #     AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID_PROD_CN }}
+      #     AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY_PROD_CN }}
+      #     BUCKET_NAME: ${{ vars.OTA_BUCKET_NAME_CN }}
+      #     BUCKET_PREFIX: ${{ inputs.tag_name || github.event.release.tag_name }}
+      #   run: |
+      #     deno task upload-to-s3
+
+      # - name: Upload to Tencent COS
+      #   uses: zkqiang/tencent-cos-action@v0.1.0
+      #   with:
+      #     args: upload -rf --sync --delete -y ./downloads/ /${{ inputs.tag_name || github.event.release.tag_name }}
+      #     secret_id: ${{ secrets.QCLOUD_CICD_SECRET_ID }}
+      #     secret_key: ${{ secrets.QCLOUD_CICD_SECRET_KEY }}
+      #     bucket: devo-ota-files-1309895968
+      #     region: ap-guangzhou
+
+      - name: Publish to ${{ matrix.env }}
+        if: ${{ !inputs.only_upload || github.event.release }}
+        env:
+          ASSETS_DIR: ./downloads
+          API_BASE_URL: ${{ vars.API_BASE_URL }}
+          API_SECRET: ${{ secrets.API_SECRET }}
+          BUCKET_PREFIX: ${{ github.event.release.tag_name }}
+          RELEASE_TAG_NAME: ${{ inputs.tag_name || github.event.release.tag_name }}
+          RELEASE_NOTES: ${{ inputs.release_notes || github.event.release.body }}
+        run: |
+          deno task publish
